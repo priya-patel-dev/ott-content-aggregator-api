@@ -2,7 +2,7 @@
 from fastapi import FastAPI
 
 from src.api.endpoints.health import router as health_router
-
+from src.api.endpoints.auth import router as auth_router
 
 app = FastAPI(
     title="OTT Content Aggregator API",
@@ -21,3 +21,4 @@ async def home() -> dict[str, str]:
 
 # Register health router
 app.include_router(health_router)
+app.include_router(auth_router)
