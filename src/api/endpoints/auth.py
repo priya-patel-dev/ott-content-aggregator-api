@@ -4,6 +4,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.database import get_db
 from src.schemas.user import UserCreate, UserResponse
 from src.services.auth_service import register_user
+from src.schemas.user import LoginRequest, LoginResponse
+from src.services.auth_service import authenticate_user
 
 
 router = APIRouter(
@@ -31,3 +33,30 @@ async def register(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(error)
         ) from error
+
+
+@router.post(
+    "/login",
+    response_model=LoginResponse
+)
+async def login(
+    login_data: LoginRequest,
+    db: AsyncSession = Depends(get_db)
+) -> LoginResponse:
+
+    user = await authenticate_user(
+        db=db,
+        email=str(login_data.email),
+        password=login_data.password
+    )
+
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password"
+        )
+
+    return LoginResponse(
+        message="Login successful",
+        user=user
+    )
