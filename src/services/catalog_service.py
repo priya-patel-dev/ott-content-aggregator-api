@@ -1,14 +1,25 @@
-from sqlalchemy import select
+from typing import Literal
+
+from sqlalchemy import asc, desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from src.core.cache import CacheService
 from src.models.genre import Genre
 from src.models.platform import Platform
 from src.models.title import Title
 from src.schemas.genre import GenreCreate, GenreUpdate
 from src.schemas.platform import PlatformCreate, PlatformUpdate
-from src.schemas.title import TitleCreate, TitleUpdate
+from src.schemas.title import (
+    PaginatedTitleResponse,
+    TitleCreate,
+    TitleResponse,
+    TitleUpdate,
+)
+
+SortField = Literal["rating", "release_year", "name", "created_at"]
+SortOrder = Literal["asc", "desc"]
 
 
 class NotFoundError(Exception):
@@ -20,10 +31,19 @@ class ConflictError(Exception):
 
 
 class CatalogService:
-    """Orchestrates CRUD operations for Genres, Platforms, and Titles."""
+    """Orchestrates CRUD, multi-filter search, and Redis caching for the OTT catalog."""
 
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(
+        self,
+        db: AsyncSession,
+        cache: CacheService | None = None,
+    ) -> None:
         self.db = db
+        self.cache = cache
+
+    async def _invalidate_cache(self) -> None:
+        if self.cache is not None:
+            await self.cache.invalidate_catalog()
 
     # -------------------------
     # Genre CRUD
@@ -48,6 +68,7 @@ class CatalogService:
             await self.db.rollback()
             raise ConflictError(f"Genre '{data.name}' already exists") from error
         await self.db.refresh(genre)
+        await self._invalidate_cache()
         return genre
 
     async def update_genre(self, genre_id: int, data: GenreUpdate) -> Genre:
@@ -61,12 +82,14 @@ class CatalogService:
             await self.db.rollback()
             raise ConflictError(f"Genre '{data.name}' already exists") from error
         await self.db.refresh(genre)
+        await self._invalidate_cache()
         return genre
 
     async def delete_genre(self, genre_id: int) -> None:
         genre = await self.get_genre(genre_id)
         await self.db.delete(genre)
         await self.db.commit()
+        await self._invalidate_cache()
 
     # -------------------------
     # Platform CRUD
@@ -100,6 +123,7 @@ class CatalogService:
             await self.db.rollback()
             raise ConflictError(f"Platform '{data.name}' already exists") from error
         await self.db.refresh(platform)
+        await self._invalidate_cache()
         return platform
 
     async def update_platform(
@@ -117,12 +141,14 @@ class CatalogService:
             await self.db.rollback()
             raise ConflictError(f"Platform '{data.name}' already exists") from error
         await self.db.refresh(platform)
+        await self._invalidate_cache()
         return platform
 
     async def delete_platform(self, platform_id: int) -> None:
         platform = await self.get_platform(platform_id)
         await self.db.delete(platform)
         await self.db.commit()
+        await self._invalidate_cache()
 
     # -------------------------
     # Title CRUD
@@ -198,6 +224,7 @@ class CatalogService:
         )
         self.db.add(title)
         await self.db.commit()
+        await self._invalidate_cache()
         return await self.get_title(title.id)
 
     async def update_title(self, title_id: int, data: TitleUpdate) -> Title:
@@ -216,9 +243,170 @@ class CatalogService:
             title.platforms = await self._resolve_platforms(platform_ids)
 
         await self.db.commit()
+        await self._invalidate_cache()
         return await self.get_title(title.id)
 
     async def delete_title(self, title_id: int) -> None:
         title = await self.get_title(title_id)
         await self.db.delete(title)
         await self.db.commit()
+        await self._invalidate_cache()
+
+    # -------------------------
+    # Advanced Search & Redis Caching
+    # -------------------------
+    async def search_titles(
+        self,
+        *,
+        q: str | None = None,
+        genre: str | None = None,
+        genre_id: int | None = None,
+        platform: str | None = None,
+        platform_id: int | None = None,
+        release_year: int | None = None,
+        min_year: int | None = None,
+        max_year: int | None = None,
+        title_type: str | None = None,
+        min_rating: float | None = None,
+        sort_by: SortField = "rating",
+        sort_order: SortOrder = "desc",
+        limit: int = 20,
+        offset: int = 0,
+        cache_namespace: str = "search",
+    ) -> tuple[PaginatedTitleResponse, bool]:
+        cache_params = {
+            "q": q.strip().lower() if q else None,
+            "genre": genre.strip().lower() if genre else None,
+            "genre_id": genre_id,
+            "platform": platform.strip().lower() if platform else None,
+            "platform_id": platform_id,
+            "release_year": release_year,
+            "min_year": min_year,
+            "max_year": max_year,
+            "title_type": title_type.strip().lower() if title_type else None,
+            "min_rating": min_rating,
+            "sort_by": sort_by,
+            "sort_order": sort_order,
+            "limit": limit,
+            "offset": offset,
+        }
+
+        cache_key = (
+            self.cache.build_key(cache_namespace, cache_params)
+            if self.cache is not None
+            else None
+        )
+
+        if self.cache is not None and cache_key is not None:
+            cached_payload = await self.cache.get_json(cache_key)
+            if cached_payload is not None:
+                cached_payload["cached"] = True
+                return PaginatedTitleResponse.model_validate(cached_payload), True
+
+        filters = []
+
+        if q and q.strip():
+            pattern = f"%{q.strip()}%"
+            filters.append(
+                or_(
+                    Title.name.ilike(pattern),
+                    Title.description.ilike(pattern),
+                )
+            )
+
+        if genre and genre.strip():
+            filters.append(
+                Title.genres.any(func.lower(Genre.name) == genre.strip().lower())
+            )
+        if genre_id is not None:
+            filters.append(Title.genres.any(Genre.id == genre_id))
+
+        if platform and platform.strip():
+            filters.append(
+                Title.platforms.any(
+                    func.lower(Platform.name) == platform.strip().lower()
+                )
+            )
+        if platform_id is not None:
+            filters.append(Title.platforms.any(Platform.id == platform_id))
+
+        if release_year is not None:
+            filters.append(Title.release_year == release_year)
+        if min_year is not None:
+            filters.append(Title.release_year >= min_year)
+        if max_year is not None:
+            filters.append(Title.release_year <= max_year)
+
+        if title_type and title_type.strip():
+            filters.append(
+                func.lower(Title.title_type) == title_type.strip().lower()
+            )
+        if min_rating is not None:
+            filters.append(Title.rating >= min_rating)
+
+        count_stmt = select(func.count(Title.id))
+        if filters:
+            count_stmt = count_stmt.where(*filters)
+        total = int((await self.db.execute(count_stmt)).scalar_one())
+
+        sort_column_map = {
+            "rating": Title.rating,
+            "release_year": Title.release_year,
+            "name": Title.name,
+            "created_at": Title.created_at,
+        }
+        sort_col = sort_column_map[sort_by]
+        primary_order = (
+            asc(sort_col).nulls_last()
+            if sort_order == "asc"
+            else desc(sort_col).nulls_last()
+        )
+
+        data_stmt = (
+            select(Title)
+            .options(selectinload(Title.genres), selectinload(Title.platforms))
+            .order_by(primary_order, Title.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        if filters:
+            data_stmt = data_stmt.where(*filters)
+
+        result = await self.db.execute(data_stmt)
+        titles = list(result.scalars().all())
+
+        response_model = PaginatedTitleResponse(
+            items=[TitleResponse.model_validate(t) for t in titles],
+            total=total,
+            limit=limit,
+            offset=offset,
+            cached=False,
+        )
+
+        if self.cache is not None and cache_key is not None:
+            await self.cache.set_json(
+                cache_key,
+                response_model.model_dump(mode="json"),
+            )
+
+        return response_model, False
+
+    async def get_popular_titles(
+        self,
+        *,
+        genre: str | None = None,
+        platform: str | None = None,
+        title_type: str | None = None,
+        limit: int = 10,
+    ) -> tuple[PaginatedTitleResponse, bool]:
+        """Return top-rated titles (e.g., Top 10 Action Movies), backed by Redis cache."""
+        return await self.search_titles(
+            genre=genre,
+            platform=platform,
+            title_type=title_type,
+            sort_by="rating",
+            sort_order="desc",
+            limit=limit,
+            offset=0,
+            cache_namespace="popular",
+        )

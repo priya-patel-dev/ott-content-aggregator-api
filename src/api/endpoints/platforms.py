@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.dependencies import get_current_user
+from src.core.cache import CacheService, get_cache
 from src.core.database import get_db
 from src.models.user import User
 from src.schemas.common import MessageResponse
@@ -51,9 +52,10 @@ async def get_platform(
 async def create_platform(
     payload: PlatformCreate,
     db: AsyncSession = Depends(get_db),
+    cache: CacheService = Depends(get_cache),
     _: User = Depends(get_current_user),
 ) -> PlatformResponse:
-    service = CatalogService(db)
+    service = CatalogService(db, cache=cache)
     try:
         platform = await service.create_platform(payload)
     except ConflictError as error:
@@ -68,9 +70,10 @@ async def update_platform(
     platform_id: int,
     payload: PlatformUpdate,
     db: AsyncSession = Depends(get_db),
+    cache: CacheService = Depends(get_cache),
     _: User = Depends(get_current_user),
 ) -> PlatformResponse:
-    service = CatalogService(db)
+    service = CatalogService(db, cache=cache)
     try:
         platform = await service.update_platform(platform_id, payload)
     except NotFoundError as error:
@@ -88,9 +91,10 @@ async def update_platform(
 async def delete_platform(
     platform_id: int,
     db: AsyncSession = Depends(get_db),
+    cache: CacheService = Depends(get_cache),
     _: User = Depends(get_current_user),
 ) -> MessageResponse:
-    service = CatalogService(db)
+    service = CatalogService(db, cache=cache)
     try:
         await service.delete_platform(platform_id)
     except NotFoundError as error:

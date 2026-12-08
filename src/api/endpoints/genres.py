@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.dependencies import get_current_user
+from src.core.cache import CacheService, get_cache
 from src.core.database import get_db
 from src.models.user import User
 from src.schemas.common import MessageResponse
@@ -50,9 +51,10 @@ async def get_genre(
 async def create_genre(
     payload: GenreCreate,
     db: AsyncSession = Depends(get_db),
+    cache: CacheService = Depends(get_cache),
     _: User = Depends(get_current_user),
 ) -> GenreResponse:
-    service = CatalogService(db)
+    service = CatalogService(db, cache=cache)
     try:
         genre = await service.create_genre(payload)
     except ConflictError as error:
@@ -67,9 +69,10 @@ async def update_genre(
     genre_id: int,
     payload: GenreUpdate,
     db: AsyncSession = Depends(get_db),
+    cache: CacheService = Depends(get_cache),
     _: User = Depends(get_current_user),
 ) -> GenreResponse:
-    service = CatalogService(db)
+    service = CatalogService(db, cache=cache)
     try:
         genre = await service.update_genre(genre_id, payload)
     except NotFoundError as error:
@@ -87,9 +90,10 @@ async def update_genre(
 async def delete_genre(
     genre_id: int,
     db: AsyncSession = Depends(get_db),
+    cache: CacheService = Depends(get_cache),
     _: User = Depends(get_current_user),
 ) -> MessageResponse:
-    service = CatalogService(db)
+    service = CatalogService(db, cache=cache)
     try:
         await service.delete_genre(genre_id)
     except NotFoundError as error:
